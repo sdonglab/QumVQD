@@ -13,6 +13,8 @@
 #   - Added VQD loss and excited-state driver routines
 #   - Added particle-number-preserving slicing and bosonic Hamiltonian
 #     construction utilities
+#   - Added optional particle-number projection after the ansatz
+#     (post-selection), for comparison with Hamming-weight filtering
 #
 
 
@@ -242,15 +244,61 @@ def compute_overlap(psi1, psi2):
     return tf.abs(overlap) ** 2
 
 
+# ---------------------------------------------------------------------------
+# Particle-number projection applied AFTER the ansatz (post-selection).
+# Used to compare against Hamming-weight filtering, where the restriction is
+# applied BEFORE the ansatz by building the circuit on the reduced space.
+
+def hamming_weight_indices(nfocks, n_electrons):
+    """Indices of the composite Fock basis states with Hamming weight n_electrons.
+    Matches the indices kept by slice_bosonic_hamiltonian(). Assumes each Fock
+    cutoff is a power of two (e.g. 16, i.e. four qubits per qumode)."""
+    dim = int(np.prod(nfocks))
+    return tf.constant([i for i in range(dim) if bin(i).count('1') == n_electrons],
+                       dtype=tf.int32)
+
+@tf.function
+def project_state(psi, idx):
+    """Return P|ψ⟩/‖P|ψ⟩‖ restricted to the sector indices idx, and the
+    post-selection probability ⟨ψ|P|ψ⟩ = ‖P|ψ⟩‖²."""
+    psi_p = tf.gather(psi, idx, axis=0)
+    p_keep = tf.math.real(tf.reduce_sum(tf.math.conj(psi_p) * psi_p))
+    return psi_p / tf.cast(tf.sqrt(p_keep), psi.dtype), p_keep
+
+@tf.function
+def energy_projected_H(psi, H_block, idx):
+    """Compute ⟨Pψ|H|Pψ⟩/⟨ψ|P|ψ⟩, with H_block the Hamiltonian restricted to the
+    idx sector (the output of slice_bosonic_hamiltonian())."""
+    psi_p, _ = project_state(psi, idx)
+    H_psi = tf.matmul(H_block, psi_p)
+    expectation = tf.matmul(tf.transpose(tf.math.conj(psi_p)), H_psi)[0, 0]
+    return tf.math.real(expectation)
+
+@tf.function
+def compute_overlap_projected(psi1, psi2, idx):
+    """Compute |⟨Pψ1|Pψ2⟩|² between projected, renormalized states."""
+    psi1_p, _ = project_state(psi1, idx)
+    psi2_p, _ = project_state(psi2, idx)
+    overlap = tf.matmul(tf.transpose(tf.math.conj(psi1_p)), psi2_p)[0, 0]
+    return tf.abs(overlap) ** 2
+
+# ---------------------------------------------------------------------------
+
 
 def vqd_loss_multi_qumode(Xvec, H_ops, coeffs, prev_states_params, betas,
-                          nfocks, ndepth, full_bosonic_H = None):
-    """VQD loss with overlap penalties for multi-qumode system"""
+                          nfocks, ndepth, full_bosonic_H = None, proj_idx = None):
+    """VQD loss with overlap penalties for multi-qumode system.
+
+    If proj_idx is given, the ansatz output is projected onto the sector proj_idx
+    before evaluating the energy and overlaps, and full_bosonic_H must be the
+    sliced Hamiltonian for that sector."""
 
     psi = state_from_ansatz_multi_qumode(Xvec, nfocks, ndepth)
 
     # Energy
-    if full_bosonic_H is not None:
+    if proj_idx is not None:
+      energy = energy_projected_H(psi, full_bosonic_H, proj_idx)
+    elif full_bosonic_H is not None:
       energy = energy_full_H(psi, full_bosonic_H)
     else:
       energy = energy_multi_qumode(psi, H_ops, coeffs)
@@ -261,7 +309,10 @@ def vqd_loss_multi_qumode(Xvec, H_ops, coeffs, prev_states_params, betas,
 
     for i, prev_params in enumerate(prev_states_params):
         psi_prev = state_from_ansatz_multi_qumode(prev_params, nfocks, ndepth)
-        overlap = compute_overlap(psi, psi_prev)
+        if proj_idx is not None:
+            overlap = compute_overlap_projected(psi, psi_prev, proj_idx)
+        else:
+            overlap = compute_overlap(psi, psi_prev)
         overlap_penalty += tf.cast(betas[i], tf.float64) * tf.cast(overlap, tf.float64)
 
     return energy + overlap_penalty
@@ -270,7 +321,7 @@ def vqd_loss_multi_qumode(Xvec, H_ops, coeffs, prev_states_params, betas,
 def multi_qumode_vqd(H_ops=None, coeffs=None, nfocks=[16], ndepth=20,
                      prev_states_params=None, betas=None,
                      niter=1000, threshold=1e-8, Xvec=None,
-                     parallel_iterations=1, full_bosonic_H = None):
+                     parallel_iterations=1, full_bosonic_H = None, proj_idx = None):
     """
     VQD for multi-qumode systems
 
@@ -286,11 +337,16 @@ def multi_qumode_vqd(H_ops=None, coeffs=None, nfocks=[16], ndepth=20,
     Xvec -- Initial parameters for ansatz 
     full_bosonic_H -- Optional full Hamiltonian matrix for direct energy evaluation. Tends to be more efficient than using H_ops.
     prev_state_params -- List of parameter vectors for previously found states (for overlap penalties)
+    proj_idx -- Optional sector indices from hamming_weight_indices(). If given, the ansatz output is
+                projected onto this sector after the circuit (post-selection) before evaluating the
+                energy and overlaps. full_bosonic_H must then be the sliced Hamiltonian.
     """
     if prev_states_params is None:
         prev_states_params = []
     if betas is None:
         betas = []
+    if proj_idx is not None and full_bosonic_H is None:
+        raise ValueError("Projection after the ansatz requires full_bosonic_H (the sliced Hamiltonian).")
 
     H_ops_tf = None
     coeffs_tf = None
@@ -316,7 +372,8 @@ def multi_qumode_vqd(H_ops=None, coeffs=None, nfocks=[16], ndepth=20,
     @tf.function
     def loss_fn(X):
         return vqd_loss_multi_qumode(X, H_ops_tf, coeffs_tf, prev_states_params,
-                                     betas, nfocks, ndepth, full_bosonic_H = full_bosonic_H)
+                                     betas, nfocks, ndepth, full_bosonic_H = full_bosonic_H,
+                                     proj_idx = proj_idx)
 
     # Gradient function
     @tf.function
@@ -337,7 +394,9 @@ def multi_qumode_vqd(H_ops=None, coeffs=None, nfocks=[16], ndepth=20,
     )
 
     final_state = state_from_ansatz_multi_qumode(result.position, nfocks, ndepth)
-    if full_bosonic_H is not None:
+    if proj_idx is not None:
+      final_energy = energy_projected_H(final_state, full_bosonic_H, proj_idx)
+    elif full_bosonic_H is not None:
       final_energy = energy_full_H(final_state, full_bosonic_H)
     else:
       final_energy = energy_multi_qumode(final_state, H_ops_tf, coeffs_tf)
@@ -425,7 +484,8 @@ def partition_qubits(n_qubits, qubits_per_mode=4):
 def find_excited_states_multi_qumode(H_ops=None, coeffs=None, nfocks=[16], ndepth=20, num_states=1,
                                      beta_factor=3.0, niter=2000, threshold=1e-10,
                                      parallel_iterations=1, Xvec = None, full_bosonic_H = None,
-                                     prev_state_params = [], save_files = False, save_dir = None, hhdis = None):
+                                     prev_state_params = [], save_files = False, save_dir = None, hhdis = None,
+                                     n_electrons_for_projection = None):
     """
     Find ground and excited states using multi-qumode VQD
     
@@ -445,6 +505,11 @@ def find_excited_states_multi_qumode(H_ops=None, coeffs=None, nfocks=[16], ndept
     save_files -- Whether to save results to files after each state is found
     save_dir -- Directory to save results if save_files is True
     hhdis -- radial distances used (only used when saving data to files)    
+    n_electrons_for_projection -- If set, the ansatz acts on the full space given by nfocks and its output is
+                              projected onto the sector with this many electrons (Hamming weight) before
+                              evaluating the energy and overlaps (projection after the ansatz). full_bosonic_H
+                              must then be the sliced Hamiltonian from slice_bosonic_hamiltonian(). The
+                              post-selection probability of each state is printed and saved to p_keep.json.
     """
 
     energies = []
@@ -452,6 +517,12 @@ def find_excited_states_multi_qumode(H_ops=None, coeffs=None, nfocks=[16], ndept
     results = []
     states = []
     overlaps_list = []
+
+    proj_idx = None
+    p_keeps = None
+    if n_electrons_for_projection is not None:
+        proj_idx = hamming_weight_indices(nfocks, n_electrons_for_projection)
+        p_keeps = []
 
     num_prev_states = len(prev_state_params)
     print(f"num_prev_states = {num_prev_states}")
@@ -467,7 +538,7 @@ def find_excited_states_multi_qumode(H_ops=None, coeffs=None, nfocks=[16], ndept
                 H_ops, coeffs, nfocks, ndepth,
                 niter=niter, threshold=threshold,
                 parallel_iterations=parallel_iterations, Xvec = Xvec,
-                full_bosonic_H = full_bosonic_H
+                full_bosonic_H = full_bosonic_H, proj_idx = proj_idx
             )
         else:
             # Excited states with overlap penalties
@@ -479,14 +550,17 @@ def find_excited_states_multi_qumode(H_ops=None, coeffs=None, nfocks=[16], ndept
                 betas=betas,
                 niter=niter, threshold=threshold,
                 parallel_iterations=parallel_iterations, Xvec = Xvec,
-                full_bosonic_H = full_bosonic_H
+                full_bosonic_H = full_bosonic_H, proj_idx = proj_idx
             )
 
         # Check orthogonality
         state_overlaps = []
         if k > 0:
             for i in range(k - num_prev_states):
-                overlap = compute_overlap(state, states[i]).numpy()
+                if proj_idx is not None:
+                    overlap = compute_overlap_projected(state, states[i], proj_idx).numpy()
+                else:
+                    overlap = compute_overlap(state, states[i]).numpy()
                 print(f"Overlap with state {i+num_prev_states}: {overlap:.6e}")
                 state_overlaps.append({'with_state': i + num_prev_states, 'overlap': float(overlap)})
 
@@ -496,12 +570,17 @@ def find_excited_states_multi_qumode(H_ops=None, coeffs=None, nfocks=[16], ndept
         state_params.append(params.numpy())
         results.append(result)
         states.append(state)
+        if proj_idx is not None:
+            p_keeps.append(float(project_state(state, proj_idx)[1].numpy()))
         if save_files:
           save_data_to_files(energies, state_params, results, psis=states, overlaps_list=overlaps_list,
                               save_dir=save_dir, ndepth=ndepth, nfocks=nfocks, num_states=num_states, beta_factor=beta_factor, 
-                              niter=niter, threshold=threshold, hhdis=hhdis)
+                              niter=niter, threshold=threshold, hhdis=hhdis, p_keeps=p_keeps,
+                              projection_n_electrons=n_electrons_for_projection)
 
         print(f"State {k} energy: {energy.numpy():.6f}")
+        if proj_idx is not None:
+            print(f"Post-selection probability: {p_keeps[-1]:.4f}")
         print(f"Converged: {result.converged.numpy()}")
 
 
@@ -837,7 +916,7 @@ def compute_fci_states_h2(R, nroots):
 
 def save_data_to_files(energies=[], state_params=[], results=[], psis=[], overlaps_list = [], save_dir = None, 
                        ndepth=None, nfocks=None, num_states=None, beta_factor=None, niter=None, threshold=None,
-                         hhdis=None, coeffs=None):
+                         hhdis=None, coeffs=None, p_keeps=None, projection_n_electrons=None):
 
     """
     Save data to JSON and NumPy files.
@@ -886,6 +965,11 @@ def save_data_to_files(energies=[], state_params=[], results=[], psis=[], overla
 
     if coeffs is not None:
         scalar_values['coeffs'] = [float(c) for c in coeffs]
+    if projection_n_electrons is not None:
+        scalar_values['projection_n_electrons'] = int(projection_n_electrons)
+    if p_keeps is not None:
+        with open(f'{SAVE_DIR}/p_keep.json', 'w') as f:
+            json.dump(p_keeps, f, indent=2)
     with open(f'{SAVE_DIR}/run_parameters.json', 'w') as f:
         json.dump(scalar_values, f, indent=2)
 
